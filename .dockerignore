@@ -1,0 +1,11 @@
+.git
+.gitignore
+node_modules
+**/node_modules
+*.log
+.DS_Store
+REPORT.md
+# 自测与脚本不进运行镜像（Compose 构建各自只 COPY 需要的目录）
+test
+scripts
+.selftest-logs

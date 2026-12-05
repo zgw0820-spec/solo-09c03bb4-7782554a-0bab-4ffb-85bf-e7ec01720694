@@ -1,0 +1,14 @@
+{
+  "name": "gsb-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "试传页静态托管与试传任务 API（内置原始 HTTP 客户端）",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}

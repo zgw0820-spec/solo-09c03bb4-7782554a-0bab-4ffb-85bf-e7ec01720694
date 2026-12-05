@@ -1,0 +1,16 @@
+{
+  "name": "gsb-100-continue-gate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "分站慢链路定长上传 100-continue 门控代理 + 样例制品库源站 + 试传页",
+  "scripts": {
+    "selftest": "node test/selftest.mjs",
+    "local": "bash scripts/run-local.sh",
+    "compose:up": "docker compose up --build",
+    "compose:down": "docker compose down"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}

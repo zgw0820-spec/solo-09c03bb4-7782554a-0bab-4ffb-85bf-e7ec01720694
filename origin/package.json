@@ -1,0 +1,14 @@
+{
+  "name": "gsb-origin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "样例制品库源站（正常同意 / 同名提前拒收 / 旧源站只等正文）",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}

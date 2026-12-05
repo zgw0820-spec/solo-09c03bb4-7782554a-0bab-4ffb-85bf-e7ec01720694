@@ -1,0 +1,14 @@
+{
+  "name": "gsb-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "分站 HTTP/1.1 定长上传 100-continue 门控代理",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}

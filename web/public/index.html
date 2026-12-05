@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>分站慢链路上传 · 100-continue 门控代理试传台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">⇪</span>
+      <div>
+        <h1>分站慢链路构建包上传 · 100-continue 门控试传台</h1>
+        <p class="subtitle">
+          试传执行器（原始 HTTP/1.1 客户端） → <b>分站代理 :18080</b>（定长门控 + 流式透传） →
+          <b>样例制品库源站 :19000</b>
+        </p>
+      </div>
+    </div>
+    <div class="topbar-end">
+      <span id="stackBadge" class="badge badge-muted">检测服务中…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左：控制面板 -->
+    <section class="card controls">
+      <h2>① 试传参数</h2>
+
+      <fieldset class="field">
+        <legend>客户端行为（网页切换）</legend>
+        <div class="segmented" id="clientMode">
+          <label class="seg">
+            <input type="radio" name="clientMode" value="expect" checked />
+            <span>等待 100<br /><small>带 Expect，收到代理 100 再发正文</small></span>
+          </label>
+          <label class="seg">
+            <input type="radio" name="clientMode" value="direct" />
+            <span>直发正文<br /><small>发完请求头立即写正文</small></span>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="field">
+        <legend>样例源站模式</legend>
+        <select id="originMode" class="select">
+          <option value="agree">正常源站：同意延时后回 100，再收正文</option>
+          <option value="reject">提前拒收：发现同名包，正文前回 409</option>
+          <option value="bodyonly">旧源站：只等正文，从不回 100</option>
+        </select>
+      </fieldset>
+
+      <div class="field">
+        <label class="label-row" for="waitTimeoutMs">
+          <span>代理等待时限（发出请求头后等源站 100）</span>
+          <code id="waitTimeoutVal">1500 ms</code>
+        </label>
+        <input type="range" id="waitTimeoutMs" min="0" max="10000" step="100" value="1500" />
+        <div class="hint">到期即放行正文，兼容不回 100 的旧源站。</div>
+      </div>
+
+      <div class="field">
+        <label class="label-row" for="agreeDelayMs">
+          <span>源站同意延时（多久后发 100）</span>
+          <code id="agreeDelayVal">400 ms</code>
+        </label>
+        <input type="range" id="agreeDelayMs" min="0" max="10000" step="100" value="400" />
+        <div class="hint">把它调得比等待时限大，可复现“超时先放行、迟到 100 只忽略”。</div>
+      </div>
+
+      <div class="field">
+        <label class="label-row" for="packageName"><span>构建包名（制品库同名判定）</span></label>
+        <input type="text" id="packageName" class="text" value="build-pkg.tar.gz" list="pkgNames" />
+        <datalist id="pkgNames">
+          <option value="build-pkg.tar.gz"></option>
+          <option value="existing-pkg.bin"></option>
+          <option value="gsb-base-1.0.0.tar.gz"></option>
+        </datalist>
+        <div class="hint">预置同名包：<code>existing-pkg.bin</code>、<code>gsb-base-1.0.0.tar.gz</code>（选“提前拒收”必退）。</div>
+      </div>
+
+      <div class="field-row">
+        <div class="field">
+          <label class="label-row" for="sizeBytes"><span>包大小</span></label>
+          <select id="sizeBytes" class="select">
+            <option value="65536">64 KiB</option>
+            <option value="262144">256 KiB</option>
+            <option value="1048576" selected>1 MiB</option>
+            <option value="4194304">4 MiB</option>
+            <option value="16777216">16 MiB</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="label-row" for="rateBps"><span>慢链路速率（代理→源站限速）</span></label>
+          <select id="rateBps" class="select">
+            <option value="0">不限速</option>
+            <option value="131072">128 KiB/s</option>
+            <option value="262144" selected>256 KiB/s</option>
+            <option value="524288">512 KiB/s</option>
+            <option value="1048576">1 MiB/s</option>
+          </select>
+        </div>
+      </div>
+
+      <details class="field advanced">
+        <summary>统计端点地址（一般不用改）</summary>
+        <label class="label-row" for="proxyBase"><span>代理统计基址</span></label>
+        <input type="text" id="proxyBase" class="text" />
+        <label class="label-row" for="originBase"><span>源站统计基址</span></label>
+        <input type="text" id="originBase" class="text" />
+      </details>
+
+      <div class="actions">
+        <button id="startBtn" class="btn btn-primary">开始试传</button>
+        <button id="abortBtn" class="btn btn-danger" disabled>中止</button>
+        <button id="resetBtn" class="btn btn-ghost">清空记录</button>
+      </div>
+    </section>
+
+    <!-- 右：实时观测与结果 -->
+    <section class="rightcol">
+      <section class="card">
+        <h2>② 实时传输观测</h2>
+        <div class="phase-row">
+          <span id="phaseBadge" class="badge badge-muted">空闲</span>
+          <span id="outcomeBadge" class="badge badge-hidden"></span>
+          <span id="uidText" class="uid"></span>
+        </div>
+
+        <div class="meters">
+          <div class="meter">
+            <div class="meter-head"><span>客户端 → 代理（客户端已发）</span><code id="clientBytes">0 B</code></div>
+            <div class="bar"><div id="clientBar" class="bar-fill bar-client"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-head"><span>代理读到的正文（自客户端）</span><code id="proxyReadBytes">0 B</code></div>
+            <div class="bar"><div id="proxyReadBar" class="bar-fill bar-proxy"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-head"><span>代理发往源站（已提交）</span><code id="proxySentBytes">0 B</code></div>
+            <div class="bar"><div id="proxySentBar" class="bar-fill bar-proxy"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-head"><span>源站读到的正文</span><code id="originReadBytes">0 B</code></div>
+            <div class="bar"><div id="originReadBar" class="bar-fill bar-origin"></div></div>
+          </div>
+        </div>
+
+        <div class="timing-grid">
+          <div class="stat"><label>开传耗时（发头→放行）</label><strong id="startLatency">—</strong></div>
+          <div class="stat"><label>放行原因</label><strong id="releaseReason">—</strong></div>
+          <div class="stat"><label>客户端收到 100 耗时</label><strong id="client100Ms">—</strong></div>
+          <div class="stat"><label>源站回 100 延时</label><strong id="origin100Ms">—</strong></div>
+          <div class="stat"><label>代理等待时限</label><strong id="cfgWait">—</strong></div>
+          <div class="stat"><label>最终状态码</label><strong id="statusCode" class="status-none">—</strong></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>③ 结果与校验</h2>
+        <div id="resultSummary" class="result-empty">尚未试传。选择参数后点击“开始试传”。</div>
+        <pre id="resultJson" class="json hidden"></pre>
+        <div id="integrity" class="integrity hidden"></div>
+      </section>
+
+      <section class="card">
+        <h2>④ 事件时间线</h2>
+        <div id="log" class="log"><div class="log-line log-dim">等待开始…</div></div>
+      </section>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div>
+      <b>门控规则</b>：代理向源站发头时强制 <code>Expect: 100-continue</code>；自请求头发出起，收到源站 100 或等待超时才放行正文；
+      放行前收到拒收则原样转回状态码且源站正文为 0；超时放行后迟到的 100 只记录、不重复放行。
+    </div>
+    <div class="footer-links">
+      <a href="/api/health" target="_blank">web /api/health</a>
+      <a href="http://localhost:18080/__proxy/stats" target="_blank">代理统计</a>
+      <a href="http://localhost:19000/__origin/stats" target="_blank">源站统计</a>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

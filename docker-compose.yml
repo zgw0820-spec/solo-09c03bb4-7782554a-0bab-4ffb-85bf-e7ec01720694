@@ -1,0 +1,84 @@
+# 分站 100-continue 门控代理 + 样例制品库源站 + 试传页
+# 启动：docker compose up --build
+# 试传页：http://localhost:18088
+# 代理统计：http://localhost:18080/__proxy/stats
+# 源站统计：http://localhost:19000/__origin/stats
+name: gsb-100-continue-gate
+
+services:
+  origin:
+    build:
+      context: .
+      dockerfile: origin/Dockerfile
+    image: gsb-origin:100gate
+    container_name: gsb-origin
+    environment:
+      ORIGIN_PORT: "9000"
+      SEED_PACKAGE_NAMES: "existing-pkg.bin,gsb-base-1.0.0.tar.gz"
+    ports:
+      - "19000:9000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/__origin/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    networks:
+      - gsb-net
+    restart: unless-stopped
+
+  proxy:
+    build:
+      context: .
+      dockerfile: proxy/Dockerfile
+    image: gsb-proxy:100gate
+    container_name: gsb-proxy
+    depends_on:
+      origin:
+        condition: service_healthy
+    environment:
+      PROXY_PORT: "8080"
+      ORIGIN_URL: "http://origin:9000"
+      PROXY_DEFAULT_WAIT_MS: "1500"
+      PROXY_MAX_WAIT_MS: "15000"
+    # 暴露 gc 供自测 /__proxy/stats?gc=1 做内存平稳性采样（对正常运行无影响）
+    command: ["node", "--expose-gc", "/app/proxy/src/server.js"]
+    ports:
+      - "18080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/__proxy/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    networks:
+      - gsb-net
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    image: gsb-web:100gate
+    container_name: gsb-web
+    depends_on:
+      proxy:
+        condition: service_healthy
+    environment:
+      WEB_PORT: "8088"
+      PROXY_URL: "http://proxy:8080"
+    ports:
+      - "18088:8088"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8088/api/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    networks:
+      - gsb-net
+    restart: unless-stopped
+
+networks:
+  gsb-net:
+    driver: bridge
