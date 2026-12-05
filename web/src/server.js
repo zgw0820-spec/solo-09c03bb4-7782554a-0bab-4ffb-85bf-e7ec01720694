@@ -71,7 +71,7 @@ function readJsonBody(req, limit = 64 * 1024) {
 
 function validateConfig(input) {
   const clientMode = input.clientMode === 'direct' ? 'direct' : 'expect';
-  const originMode = ['agree', 'reject', 'bodyonly'].includes(input.originMode) ? input.originMode : 'agree';
+  const originMode = ['agree', 'reject', 'bodyonly', 'badformat'].includes(input.originMode) ? input.originMode : 'agree';
   const clampInt = (v, def, min, max) => {
     const n = Number(v);
     if (!Number.isFinite(n)) return def;
@@ -81,9 +81,12 @@ function validateConfig(input) {
   const agreeDelay = clampInt(input.agreeDelayMs, 400, 0, 10000);
   const sizeBytes = clampInt(input.sizeBytes, 1024 * 1024, 1024, 64 * 1024 * 1024);
   const rateBps = clampInt(input.rateBps, 256 * 1024, 0, 10 * 1024 * 1024);
+  // 中途格式拒收样例参数：源站流式探针窗口与两段错误说明间隔。
+  const badAtBytes = clampInt(input.badAtBytes, 64 * 1024, 1024, 16 * 1024 * 1024);
+  const errSegmentDelayMs = clampInt(input.errSegmentDelayMs, 350, 0, 10000);
   let name = String(input.packageName || 'build-pkg.tar.gz').trim();
   name = name.replace(/[^\w.\-一-龥]/g, '_').slice(0, 120) || 'build-pkg.tar.gz';
-  return { clientMode, originMode, waitTimeoutMs, agreeDelay, sizeBytes, rateBps, packageName: name };
+  return { clientMode, originMode, waitTimeoutMs, agreeDelay, sizeBytes, rateBps, packageName: name, badAtBytes, errSegmentDelayMs };
 }
 
 function serveStatic(req, res, pathname) {
@@ -140,6 +143,8 @@ const server = http.createServer(async (req, res) => {
         name: config.packageName,
         originMode: config.originMode,
         agreeDelay: config.agreeDelay,
+        badAtBytes: config.badAtBytes,
+        errSegmentDelayMs: config.errSegmentDelayMs,
       });
 
       runTrial({

@@ -127,7 +127,13 @@ function rawChunkedUpload(uid) {
 
 async function runTrialCase(label, opts) {
   const uid = opts.uid || `${label}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  const path = buildUploadPath({ name: opts.name || 'selftest-pkg.bin', originMode: opts.originMode, agreeDelay: opts.agreeDelay });
+  const path = buildUploadPath({
+    name: opts.name || 'selftest-pkg.bin',
+    originMode: opts.originMode,
+    agreeDelay: opts.agreeDelay,
+    badAtBytes: opts.badAtBytes,
+    errSegmentDelayMs: opts.errSegmentDelayMs,
+  });
   const t0 = Date.now();
   const result = await runTrial({
     proxyUrl: PROXY_URL,
@@ -147,6 +153,167 @@ async function runTrialCase(label, opts) {
   return { uid, result, proxy: p, origin: o, wallMs };
 }
 
+// 裸 keep-alive 客户端：慢节奏发正文、并发收两段 422；响应读完且正文发完后，
+// 在同一条连接上再发 GET，验证代理已排空本次剩余正文、连接可复用。
+function midRejectKeepAliveProbe(uid, opts = {}) {
+  const size = opts.sizeBytes ?? 512 * KIB;
+  const badAt = opts.badAtBytes ?? 64 * KIB;
+  const errDelay = opts.errSegmentDelayMs ?? 300;
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  return new Promise((resolve) => {
+    const u = new URL(PROXY_URL);
+    const t0 = Date.now();
+    const probe = {
+      uid, status: null, body: '', chunkTimes: [], segment1At: null, segment2At: null,
+      sentAtRespEnd: null, reuseStatus: null, reuseBody: null, error: null,
+    };
+    let sent = 0;
+    let settled = false;
+    const finish = (extra = {}) => {
+      if (settled) return;
+      settled = true;
+      try { agent.destroy(); } catch { /* noop */ }
+      resolve({ ...probe, ...extra });
+    };
+    const timer = setTimeout(() => finish({ error: 'probe timeout' }), 20000);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    const req = http.request({
+      hostname: u.hostname || '127.0.0.1',
+      port: u.port || 80,
+      method: 'PUT',
+      path: `/packages/t10-mid-reuse.bin?mode=badformat&agreeDelay=100&badAt=${badAt}&errDelay=${errDelay}`,
+      headers: { 'content-length': String(size), 'x-upload-id': uid, 'x-proxy-wait-timeout-ms': '3000' },
+      agent,
+    });
+
+    req.on('socket', (socket) => {
+      socket.on('error', () => { /* 复用/收尾阶段的重置由响应断言覆盖 */ });
+    });
+    req.on('response', (res) => {
+      probe.status = res.statusCode;
+      const chunks = [];
+      res.on('data', (d) => {
+        chunks.push(d);
+        const at = Date.now() - t0;
+        probe.chunkTimes.push(at);
+        const text = d.toString('utf8');
+        if (text.includes('错误说明 1/2') && probe.segment1At == null) probe.segment1At = at;
+        if (text.includes('错误说明 2/2') && probe.segment2At == null) probe.segment2At = at;
+      });
+      res.on('end', () => {
+        probe.body = Buffer.concat(chunks).toString('utf8');
+        probe.sentAtRespEnd = sent;
+      });
+      res.on('error', (err) => finish({ error: `response: ${err.message}` }));
+    });
+    req.on('error', (err) => {
+      // 响应已完整后客户端侧的连接重置不影响结论；未收到响应则记为失败。
+      if (probe.status == null) finish({ error: `request: ${err.code} ${err.message}` });
+    });
+
+    req.flushHeaders();
+    const chunk = 8 * KIB;
+    const pump = () => {
+      if (settled) return;
+      if (sent >= size) {
+        try { req.end(); } catch { /* noop */ }
+        return;
+      }
+      const n = Math.min(chunk, size - sent);
+      const ok = req.write(Buffer.alloc(n, 0x42));
+      sent += n;
+      if (ok === false) req.once('drain', () => setTimeout(pump, 10));
+      else setTimeout(pump, 30); // ~270 KiB/s 的慢客户端
+    };
+    pump();
+
+    // 等正文全部写出后，在同一 keep-alive agent 上发复用 GET。
+    const waitSent = setInterval(() => {
+      if (sent >= size) {
+        clearInterval(waitSent);
+        setTimeout(() => {
+          if (settled) return;
+          const g = http.request({
+            hostname: u.hostname || '127.0.0.1', port: u.port || 80,
+            method: 'GET', path: '/__proxy/health', agent,
+          }, (gr) => {
+            let b = '';
+            gr.on('data', (d) => { b += d; });
+            gr.on('end', () => { probe.reuseStatus = gr.statusCode; probe.reuseBody = b; finish(); });
+          });
+          g.on('error', (err) => finish({ error: `reuse GET: ${err.code} ${err.message}` }));
+          g.end();
+        }, 300);
+      }
+    }, 20);
+  });
+}
+
+// 裸 Connection: close 客户端：慢发正文、收完两段 422，验证“关连接也要等响应发完”。
+function midRejectCloseProbe(uid, opts = {}) {
+  const size = opts.sizeBytes ?? 128 * KIB;
+  const badAt = opts.badAtBytes ?? 16 * KIB;
+  const errDelay = opts.errSegmentDelayMs ?? 150;
+  return new Promise((resolve) => {
+    const u = new URL(PROXY_URL);
+    const t0 = Date.now();
+    const probe = { uid, status: null, body: '', respEndAt: null, socketCloseAt: null, connectionHeader: null, error: null };
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(probe); } };
+    const timer = setTimeout(() => { probe.error = 'probe timeout'; finish(); }, 15000);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    const req = http.request({
+      hostname: u.hostname || '127.0.0.1', port: u.port || 80,
+      method: 'PUT',
+      path: `/packages/t11-close.bin?mode=badformat&agreeDelay=50&badAt=${badAt}&errDelay=${errDelay}`,
+      headers: {
+        'content-length': String(size),
+        'x-upload-id': uid,
+        connection: 'close',
+        'x-proxy-wait-timeout-ms': '3000',
+      },
+    });
+    req.on('socket', (socket) => {
+      socket.on('close', () => { probe.socketCloseAt = Date.now() - t0; });
+    });
+    req.on('response', (res) => {
+      probe.status = res.statusCode;
+      probe.connectionHeader = res.headers.connection || null;
+      const chunks = [];
+      res.on('data', (d) => chunks.push(d));
+      res.on('end', () => {
+        probe.body = Buffer.concat(chunks).toString('utf8');
+        probe.respEndAt = Date.now() - t0;
+      });
+      res.on('error', () => { /* 关连接阶段的重置无妨 */ });
+    });
+    req.on('error', () => { /* 响应完整后 RST 属 Connection: close 收尾 */ });
+    req.flushHeaders();
+    const chunk = 8 * KIB;
+    let sent = 0;
+    const pump = () => {
+      if (settled) return;
+      if (sent >= size) { try { req.end(); } catch { /* noop */ } return; }
+      const n = Math.min(chunk, size - sent);
+      const ok = req.write(Buffer.alloc(n, 0x43));
+      sent += n;
+      if (ok === false) req.once('drain', () => setTimeout(pump, 5));
+      else setTimeout(pump, 20);
+    };
+    pump();
+    // 响应读完后等服务端关闭连接（Connection: close），最多 4s。
+    const closeWait = setInterval(() => {
+      if (probe.socketCloseAt != null || probe.respEndAt != null && probe.socketCloseAt != null) {
+        clearInterval(closeWait);
+        setTimeout(finish, 100);
+      }
+    }, 30);
+    setTimeout(() => { clearInterval(closeWait); finish(); }, 6000);
+  });
+}
+
 async function scenarios() {
   console.log('\n=== T1 等待 100 客户端 + 正常源站（200ms 同意）：源站 100 放行 ===');
   {
@@ -160,7 +327,7 @@ async function scenarios() {
     check('代理向客户端回了 100', c.proxy?.clientContinueSent === true);
     check('代理读到/转发字节=包长', c.proxy?.clientBytesRead === 256 * KIB && c.proxy?.upstreamBytesWritten === 256 * KIB, `cr=${c.proxy?.clientBytesRead} uw=${c.proxy?.upstreamBytesWritten}`);
     check('源站读到字节=包长且回了 100', c.origin?.bytesRead === 256 * KIB && c.origin?.t?.continueAt != null, `ob=${c.origin?.bytesRead}`);
-    check('响应头携带门控标记', r.headers['x-proxy-gate-outcome'] === 'continue' && Number(r.headers['x-proxy-gate-wait-ms']) > 0);
+    check('响应头携带门控标记且无拒收阶段标记（正常响应不误判中途拒收）', r.headers['x-proxy-gate-outcome'] === 'continue' && Number(r.headers['x-proxy-gate-wait-ms']) > 0 && !r.headers['x-proxy-reject-phase'], JSON.stringify({ outcome: r.headers['x-proxy-gate-outcome'], rejectPhase: r.headers['x-proxy-reject-phase'] }));
     console.log(`    实测：开传耗时 ${c.proxy?.gateWaitMs}ms，客户端收到100 ${r.client.continueDelayMs}ms，总耗时 ${c.wallMs}ms`);
   }
 
@@ -297,6 +464,56 @@ async function scenarios() {
     }
     check('页面任务完成', final?.state === 'done', `state=${final?.state} err=${final?.error}`);
     check('页面任务经代理上传成功且字节/哈希正确', final?.result?.statusCode === 200 && final.result.bodyJson?.bytesRead === 64 * KIB && final.result.bodyJson?.sha256 === final.result.client.sha256, `status=${final?.result?.statusCode}`);
+  }
+
+  console.log('\n=== T9 正文中途格式拒收（badformat 422，两段流式说明）：代理立即切断余下正文 ===');
+  {
+    const size = 512 * KIB;
+    const c = await runTrialCase('t9', {
+      clientMode: 'expect', originMode: 'badformat', name: 't9-bad-format.bin',
+      agreeDelay: 150, waitTimeoutMs: 3000, sizeBytes: size, rateBps: 128 * 1024,
+      badAtBytes: 64 * KIB, errSegmentDelayMs: 250,
+    });
+    const r = c.result;
+    check('中途拒收转回源站状态码 422', r.statusCode === 422, `status=${r.statusCode} err=${r.transportError}`);
+    check('完整错误说明为文本且含错误码/状态', typeof r.bodyText === 'string' && r.bodyText.includes('bad_format') && r.bodyText.includes('422'), r.bodyText?.slice(0, 160));
+    check('错误说明包含两个分段标记（两段齐全）', r.bodyText.includes('错误说明 1/2') && r.bodyText.includes('错误说明 2/2'), 'segment markers missing');
+    check('100 门控协商照旧完成（gate=continue 且客户端收到 100）', c.proxy?.gateOutcome === 'continue' && c.proxy?.clientContinueSent === true && r.client.gotContinueAt != null, `outcome=${c.proxy?.gateOutcome} c100=${r.client.continueDelayMs}`);
+    check('代理标记拒收阶段 mid-body（响应头+统计）', r.headers['x-proxy-reject-phase'] === 'mid-body' && c.proxy?.rejectPhase === 'mid-body', `hdr=${r.headers['x-proxy-reject-phase']} phase=${c.proxy?.rejectPhase}`);
+    check('代理收到拒收后停止上送：上游写入为部分前缀且严格小于包长', c.proxy?.upstreamBytesWritten > 0 && c.proxy?.upstreamBytesWritten < size, `uw=${c.proxy?.upstreamBytesWritten} size=${size}`);
+    check('停止点标记与统计一致且不超过实际写入', Number(r.headers['x-proxy-stop-at-upstream-bytes']) === c.proxy?.stoppedAtUpstreamBytes && c.proxy.stoppedAtUpstreamBytes <= c.proxy.upstreamBytesWritten, `stop=${c.proxy?.stoppedAtUpstreamBytes} uw=${c.proxy?.upstreamBytesWritten}`);
+    check('源站实收部分正文（0<bytes<包长）且阶段 bad-format-rejected', c.origin?.bytesRead > 0 && c.origin?.bytesRead < size && c.origin?.phase === 'bad-format-rejected' && c.origin?.errorCode === 'bad_format', `ob=${c.origin?.bytesRead} phase=${c.origin?.phase}`);
+    check('源站两段错误说明均已发出', c.origin?.segmentsSent === 2, `segments=${c.origin?.segmentsSent}`);
+    check('响应头透传源站实收字节标记', Number(r.headers['x-origin-bytes-read']) > 0, `x-origin-bytes-read=${r.headers['x-origin-bytes-read']}`);
+    console.log(`    实测：422 门控=${c.proxy?.gateOutcome}(${c.proxy?.gateWaitMs}ms)；代理读客户端=${c.proxy?.clientBytesRead}B（排空丢弃），代理写源站冻结=${c.proxy?.upstreamBytesWritten}B；源站实收=${c.origin?.bytesRead}B（判定@${c.origin?.rejectAtBytes}）；客户端报告已发=${r.client.bytesSent}B；端到端 ${c.wallMs}ms`);
+  }
+
+  console.log('\n=== T10 慢客户端 + 中途 422：未传完即收全两段说明；排空后同一 keep-alive 连接可复用 ===');
+  {
+    const uid = `t10-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const p = await midRejectKeepAliveProbe(uid);
+    check('慢客户端收到 422', p.status === 422, `status=${p.status} err=${p.error}`);
+    check('两段说明完整（含标记与错误码）', p.body.includes('错误说明 1/2') && p.body.includes('错误说明 2/2') && p.body.includes('bad_format'), p.body?.slice(0, 120));
+    check('错误说明确为流式两段：两段到达间隔 ≥ 180ms（配置 300ms）', p.segment1At != null && p.segment2At != null && (p.segment2At - p.segment1At) >= 180, `t1=${p.segment1At} t2=${p.segment2At} gap=${p.segment2At - p.segment1At}`);
+    check('客户端在响应结束时仍未传完整个包', p.sentAtRespEnd != null && p.sentAtRespEnd < 512 * KIB, `sentAtRespEnd=${p.sentAtRespEnd}`);
+    check('排空本次正文后同一连接复用 GET /__proxy/health → 200', p.reuseStatus === 200 && p.reuseBody?.includes('"ok":true'), `reuse=${p.reuseStatus} err=${p.error} body=${p.reuseBody?.slice(0, 80)}`);
+    await sleep(150);
+    const ps = await proxyUpload(uid);
+    const os = await originUpload(uid);
+    check('代理统计为 mid-body 且上游写入停在部分前缀', ps?.rejectPhase === 'mid-body' && ps.upstreamBytesWritten > 0 && ps.upstreamBytesWritten < 512 * KIB, JSON.stringify({ phase: ps?.phase, reject: ps?.rejectPhase, uw: ps?.upstreamBytesWritten }));
+    check('源站统计为部分实收的 bad-format-rejected', os?.phase === 'bad-format-rejected' && os.bytesRead > 0 && os.bytesRead < 512 * KIB, `ob=${os?.bytesRead} phase=${os?.phase}`);
+    console.log(`    实测：两段到达 t=${p.segment1At}/${p.segment2At}ms（间隔 ${p.segment2At - p.segment1At}ms）；响应结束时客户端仅发 ${p.sentAtRespEnd}/${512 * KIB}B；复用 GET=${p.reuseStatus}；代理上游写入=${ps?.upstreamBytesWritten}B；源站实收=${os?.bytesRead}B`);
+  }
+
+  console.log('\n=== T11 Connection: close 客户端 + 中途 422：完整响应发完后连接才关闭 ===');
+  {
+    const uid = `t11-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+    const p = await midRejectCloseProbe(uid);
+    check('close 客户端收到 422', p.status === 422, `status=${p.status} err=${p.error}`);
+    check('两段说明完整', p.body.includes('错误说明 1/2') && p.body.includes('错误说明 2/2'), p.body?.slice(0, 120));
+    check('代理响应带 Connection: close（按客户端要求）', /close/i.test(p.connectionHeader || ''), `connection=${p.connectionHeader}`);
+    check('套接字关闭发生在响应体读完之后（等响应发完再关）', p.respEndAt != null && p.socketCloseAt != null && p.socketCloseAt >= p.respEndAt - 5, `respEnd=${p.respEndAt} close=${p.socketCloseAt}`);
+    console.log(`    实测：响应体读完 t=${p.respEndAt}ms，套接字关闭 t=${p.socketCloseAt}ms，connection=${p.connectionHeader}`);
   }
 }
 

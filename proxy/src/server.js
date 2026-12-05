@@ -9,10 +9,15 @@
 //      抑制 Node 自动 100），只在放行那一刻给客户端回 100。
 //   5. 放行前收到源站最终响应（拒收，如同名包 409）：把源站状态码/响应体
 //      原样转回客户端；代理从未向源站写正文，源站实收 0 字节。
-//   6. 超时放行兼容不回 100、只等正文的旧源站；放行后迟到的 100 仅记录、
+//   6. 放行后正文转发途中收到最终拒收（如源站流式校验格式不符回 422）：
+//      Meter 立即进入丢弃模式、unpipe 切断 meter->upReq 上游腿（余下正文不再
+//      上送，已交给传输层的前缀允许到达），req->meter 腿继续背压排空客户端
+//      剩余正文以复用 keep-alive 连接；源站状态码与流式错误体由独立管线逐段
+//      回传，客户端无需传完整个包；上游响应收完后才销毁上游套接字。
+//   7. 超时放行兼容不回 100、只等正文的旧源站；放行后迟到的 100 仅记录、
 //      忽略，门控一次性触发，正文只转发一遍。
-//   7. 正文用 stream.pipeline + 计数/限速 Transform 透传并背压，代理内存
-//      不随包长增长。
+//   8. 正文用显式两段 pipe + 计数/限速 Transform 透传并背压，代理内存不随
+//      包长增长。
 //
 // 可观测：GET /__proxy/stats?uid=... 返回单次试传的实时字节数与各时刻。
 
@@ -62,6 +67,12 @@ function snapshot(st) {
     upstreamBytesWritten: st.upstreamBytesWritten,
     upstreamStatus: st.upstreamStatus,
     clientStatus: st.clientStatus,
+    // 拒收阶段：null=正常流程；'early'=门控放行前拒收（正文 0 上送）；
+    // 'mid-body'=放行转发途中收到最终拒收（立即切断剩余正文上送）。
+    rejectPhase: st.rejectPhase || null,
+    stoppedAtUpstreamBytes: st.stoppedAtUpstreamBytes ?? null,
+    midRejectLatencyMs: st.midRejectLatencyMs ?? null,
+    clientBodyDrained: Boolean(st.clientBodyDrained),
     error: st.error,
     t: { ...st.t },
     mem: process.memoryUsage(),
@@ -105,19 +116,40 @@ class MeterTransform extends Transform {
     this.st = st;
     this.bps = st.rateBps || 0;
     this.nextDue = 0;
+    // 正在按限速定时器等待交付的块：{ callback }，stopUpstream 时释放/丢弃。
+    this.pending = null;
+    this._timer = null;
   }
 
   _transform(chunk, _encoding, callback) {
+    // 无论是否已拒收，从客户端读到的字节都计数（拒收后这部分是排空丢弃）。
     this.st.clientBytesRead += chunk.length;
 
+    // 中途拒收已发生：本块只计数、直接丢弃，不再向源站写一个字节；
+    // 但必须调用 callback 让 req -> meter 这条腿的背压继续运转，
+    // 从而把客户端剩余正文排空（连接可复用）。
+    if (this.st.upstreamStopped) {
+      callback();
+      return;
+    }
+
     const deliver = () => {
+      this.pending = null;
+      this._timer = null;
       if (this.destroyed) {
         callback(new Error('meter destroyed before paced chunk delivered'));
+        return;
+      }
+      // 等待限速期间代理收到了源站中途拒收：丢弃本块（它尚未交给传输层）。
+      if (this.st.upstreamStopped) {
+        callback();
         return;
       }
       this.st.upstreamBytesWritten += chunk.length;
       callback(null, chunk);
     };
+
+    this.pending = { callback };
 
     if (!this.bps) {
       deliver();
@@ -137,8 +169,28 @@ class MeterTransform extends Transform {
     }
   }
 
+  // 源站在正文转发途中回最终拒收（如 422）：立即停止把余下正文送向源站。
+  // 已进入 upReq 写缓冲/内核发送缓冲的块属于“已交给传输层”，仍可能到达；
+  // 这里清掉尚未交付的限速定时器并释放其 _transform 回调（丢弃该在途块）。
+  stopUpstream() {
+    if (this.st.upstreamStopped) return;
+    this.st.upstreamStopped = true;
+    this.st.stoppedAtUpstreamBytes = this.st.upstreamBytesWritten;
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = null;
+    }
+    if (this.pending) {
+      const p = this.pending;
+      this.pending = null;
+      // 以无数据方式完成本次 _transform：该块被丢弃，管线继续排空客户端。
+      try { p.callback(); } catch { /* noop */ }
+    }
+  }
+
   _destroy(err, callback) {
     if (this._timer) clearTimeout(this._timer);
+    this.pending = null;
     callback(err);
   }
 }
@@ -302,6 +354,12 @@ function proxyFixedLengthUpload(req, res, { url, clientExpect, contentLength }) 
     upstreamStatus: null,
     clientStatus: null,
     error: null,
+    // 中途拒收控制：upstreamStopped=true 后 Meter 只计数丢弃，不再写源站。
+    upstreamStopped: false,
+    stoppedAtUpstreamBytes: null,
+    rejectPhase: null, // 'early'（放行前）| 'mid-body'（转发途中）
+    midRejectLatencyMs: null, // 发请求头 -> 收到中途最终响应的耗时
+    clientBodyDrained: false,
     t: {
       clientHeadersAt: Date.now(),
       upstreamHeaderSentAt: null,
@@ -326,6 +384,9 @@ function proxyFixedLengthUpload(req, res, { url, clientExpect, contentLength }) 
   let settled = false;
   let gateTimer = null;
   let meter = null;
+  // 正文管线（req -> Meter -> upReq）是否已经结束；用于区分“放行后正常响应”
+  // 与“正文还在转发途中、源站提前给最终响应（中途拒收）”。
+  let bodyPipelineDone = false;
 
   const upstreamHeaders = buildUpstreamHeaders(req.headers, true);
   const upReq = http.request({
@@ -402,14 +463,20 @@ function proxyFixedLengthUpload(req, res, { url, clientExpect, contentLength }) 
     }
   });
 
-  // 源站最终响应：放行前 = 提前拒收；放行后 = 正常响应回传。
+  // 源站最终响应：
+  //   - 门控未放行：放行前拒收（如同名 409），代理从未写正文；
+  //   - 已放行且正文管线仍在跑：正文中途拒收（如格式不符 422），
+  //     立即切断剩余正文上送，并把响应体流式转回客户端；
+  //   - 正文管线已结束：正常响应（200 等）直接回传。
   upReq.on('response', (upRes) => {
     st.t.upstreamResponseAt = Date.now();
     st.upstreamStatus = upRes.statusCode;
-    log('upstream_response', { status: upRes.statusCode, released });
+    log('upstream_response', { status: upRes.statusCode, released, bodyPipelineDone });
 
     if (!released) {
       handleEarlyRejection(upRes);
+    } else if (!bodyPipelineDone) {
+      handleMidUploadRejection(upRes);
     } else {
       relayUpstreamResponse(upRes, res, st, finishOnce);
     }
@@ -417,9 +484,16 @@ function proxyFixedLengthUpload(req, res, { url, clientExpect, contentLength }) 
 
   upReq.on('error', (err) => {
     st.error = err.message;
-    log('upstream_error', { error: err.message });
+    log('upstream_error', { error: err.message, code: err.code, midRejected: st.rejectPhase === 'mid-body' });
+    // 中途拒收之后上游连接被源站重置/提前关闭属预期收尾：422 响应由独立的
+    // upRes -> res 管线回传，绝不能在此 destroy 客户端响应连接。
+    if (st.rejectPhase === 'mid-body') {
+      return;
+    }
     if (!res.headersSent) {
-      sendJson(res, 502, { ok: false, error: 'upstream_error', detail: err.message, uid });
+      try {
+        sendJson(res, 502, { ok: false, error: 'upstream_error', detail: err.message, uid });
+      } catch { /* 响应已关闭 */ }
       finishOnce(502);
     } else {
       try { res.destroy(); } catch { /* noop */ }
@@ -444,29 +518,114 @@ function proxyFixedLengthUpload(req, res, { url, clientExpect, contentLength }) 
     log('client_request_error', { error: err.message });
   });
 
+  // 正文转发用显式两段 pipe：req(客户端正文) -> meter(计数/限速/拒收丢弃)
+  // -> upReq(源站请求)。不使用三合一 pipeline，是为了中途拒收时能只切断
+  // “meter -> upReq”上游腿、同时保留 “req -> meter” 把客户端剩余正文排空
+  // （keep-alive 连接可复用），并避免 pipeline 级联销毁客户端流。
   function startBodyPipeline() {
     meter = new MeterTransform(st);
-    pipeline(req, meter, upReq, (err) => {
-      if (err) {
-        // 客户端中止/上游重置等：若响应尚未开始，尝试 502；否则销毁。
-        st.error = st.error || err.message;
-        log('body_pipeline_error', { error: err.message, code: err.code });
-        if (!res.headersSent && !settled) {
-          sendJson(res, 502, { ok: false, error: 'body_forward_failed', detail: err.message, uid });
-          finishOnce(502);
-        } else if (!res.writableEnded) {
-          try { res.destroy(); } catch { /* noop */ }
-          finishOnce(st.upstreamStatus || st.clientStatus || 502);
-        }
+
+    req.pipe(meter);
+    meter.pipe(upReq);
+
+    let chainSettled = false;
+    const settleChain = (err, where) => {
+      if (chainSettled) return;
+      chainSettled = true;
+      bodyPipelineDone = true;
+      st.clientBodyDrained = Boolean(req.complete);
+      if (!err) {
+        log('body_pipeline_complete', {
+          clientBytesRead: st.clientBytesRead,
+          upstreamBytesWritten: st.upstreamBytesWritten,
+          clientBodyDrained: st.clientBodyDrained,
+        });
+        return;
       }
-      // 正常结束时 upReq 已由 pipeline 调用 end()；最终响应由 response 事件处理。
+      // 中途拒收路径下客户端/计量腿的提前关闭是排空收尾的预期结果；
+      // 422 响应由 relayUpstreamResponse 的独立管线回传，不动 res。
+      if (st.rejectPhase === 'mid-body') {
+        log('body_chain_end_after_mid_reject', {
+          where, error: err.message, code: err.code,
+          clientBytesRead: st.clientBytesRead, upstreamBytesWritten: st.upstreamBytesWritten,
+          clientBodyDrained: st.clientBodyDrained,
+        });
+        return;
+      }
+      // 客户端中止/计量流错误等：若响应尚未开始，尝试 502；否则销毁。
+      st.error = st.error || err.message;
+      log('body_pipeline_error', { where, error: err.message, code: err.code });
+      if (!res.headersSent && !settled && !res.destroyed) {
+        try {
+          sendJson(res, 502, { ok: false, error: 'body_forward_failed', detail: err.message, uid });
+        } catch { /* 响应套接字已关闭 */ }
+        finishOnce(502);
+      } else if (!res.writableEnded && !res.destroyed) {
+        try { res.destroy(); } catch { /* noop */ }
+        finishOnce(st.upstreamStatus || st.clientStatus || 502);
+      }
+    };
+
+    meter.on('error', (err) => settleChain(err, 'meter'));
+    req.on('error', (err) => settleChain(err, 'req'));
+    // upReq 的 error 由上方统一处理器负责（含 mid-aware 分支）。
+    // 正常路径下请求全部写出（pipe 已在 req/meter 结束后调用 upReq.end()），
+    // 'finish' 标记正文腿完成，供 response 事件区分正常响应与中途拒收。
+    upReq.on('finish', () => { bodyPipelineDone = true; });
+    req.on('end', () => { st.clientBodyDrained = true; });
+  }
+
+  // 放行后、正文仍在转发途中收到源站最终拒收（典型：源站流式校验发现格式不符
+  // 回 422，且错误说明分多段发出）。修复要点：
+  //   1. 立刻让 Meter 进入丢弃模式：清掉限速待发块，之后每个客户端块只计数、
+  //      不再 push 给上游（已进入 upReq/内核发送缓冲的字节属于“已交给传输层”，
+  //      允许到达源站）；
+  //   2. meter.unpipe(upReq) 切断上游腿并移除 pipe 的 end 传播——绝不能让管线
+  //      以“Content-Length=全包、实写=前缀”的截断请求去 end 上游连接，那会使
+  //      源站解析失步、连接/agent 复用串流；
+  //   3. req -> meter 这条腿保留：丢弃模式的 Meter 以背压读空客户端剩余正文，
+  //      req 最终 complete，客户端若复用 keep-alive 连接，本次正文已排空，
+  //      连接可直接承载下一个请求；
+  //   4. 源站响应（状态码 + 流式错误体）由独立 pipeline(upRes, res) 逐段回传，
+  //      不等待客户端传完整个包；
+  //   5. 等 upRes 读完（错误说明全部收齐）后才 upReq.destroy() 清理上游套接字；
+  //      该销毁只影响 proxy->origin 腿，不影响正在发往客户端的响应。
+  function handleMidUploadRejection(upRes) {
+    st.phase = 'mid-rejected';
+    st.rejectPhase = 'mid-body';
+    // 注意：st.gateWaitMs 保持“发头 -> 门控放行”的门控耗时（releaseGate 已设置），
+    // 中途拒收的往返耗时单独记录到 midRejectLatencyMs，避免页面把拒收时延误显示为开传耗时。
+    st.midRejectLatencyMs = st.t.upstreamResponseAt - st.t.upstreamHeaderSentAt;
+    st.gateOutcome = st.gateOutcome || (st.releaseReason === 'upstream-100' ? 'continue' : 'timeout');
+    if (gateTimer) clearTimeout(gateTimer);
+    log('mid_upload_rejection_stop_forwarding', {
+      status: upRes.statusCode,
+      gateWaitMs: st.gateWaitMs,
+      midRejectLatencyMs: st.midRejectLatencyMs,
+      clientBytesReadAtReject: st.clientBytesRead,
+      upstreamBytesWrittenAtReject: st.upstreamBytesWritten,
     });
+
+    if (meter) meter.stopUpstream();
+    if (meter) {
+      try { meter.unpipe(upReq); } catch { /* noop */ }
+    }
+    bodyPipelineDone = true; // 上游正文腿已按拒收终止
+
+    relayUpstreamResponse(upRes, res, st, finishOnce, { midBody: true });
+
+    const destroyUpstream = () => {
+      try { upReq.destroy(); } catch { /* noop */ }
+    };
+    upRes.on('end', destroyUpstream);
+    upRes.on('error', destroyUpstream);
   }
 
   // 放行前收到拒收：转回源站状态码；丢弃（计数）客户端可能已直发的正文，
   // 但绝不向源站写正文。
   function handleEarlyRejection(upRes) {
     st.phase = 'rejected';
+    st.rejectPhase = 'early';
     st.gateOutcome = 'rejected';
     st.gateWaitMs = st.t.upstreamResponseAt - st.t.upstreamHeaderSentAt;
     if (gateTimer) clearTimeout(gateTimer);
@@ -507,12 +666,20 @@ function relayUpstreamResponse(upRes, res, st, finishOnce, opts = {}) {
     outHeaders['x-proxy-client-continue-sent'] = st.clientContinueSent ? '1' : '0';
     outHeaders['x-proxy-proxy-bytes-read'] = String(st.clientBytesRead);
     outHeaders['x-proxy-upstream-bytes-written'] = String(st.upstreamBytesWritten);
+    // 拒收发生阶段标记：early=门控放行前（源站实收 0）；mid-body=转发途中
+    // （代理已按该响应立即切断余下正文，已提交前缀可能到达源站）。
+    if (st.rejectPhase) outHeaders['x-proxy-reject-phase'] = st.rejectPhase;
+    if (st.rejectPhase === 'mid-body' && st.stoppedAtUpstreamBytes != null) {
+      outHeaders['x-proxy-stop-at-upstream-bytes'] = String(st.stoppedAtUpstreamBytes);
+    }
   }
 
   res.writeHead(upRes.statusCode, outHeaders);
   pipeline(upRes, res, (err) => {
-    st.t.upstreamResponseEndAt = Date.now();
-    st.t.clientResponseEndAt = Date.now();
+    if (st) {
+      st.t.upstreamResponseEndAt = Date.now();
+      st.t.clientResponseEndAt = Date.now();
+    }
     if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
       console.log(JSON.stringify({ ts: new Date().toISOString(), svc: 'proxy', event: 'response_pipeline_error', error: err.message }));
     }

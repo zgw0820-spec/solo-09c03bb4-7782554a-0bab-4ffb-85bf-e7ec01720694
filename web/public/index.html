@@ -47,6 +47,7 @@
         <select id="originMode" class="select">
           <option value="agree">正常源站：同意延时后回 100，再收正文</option>
           <option value="reject">提前拒收：发现同名包，正文前回 409</option>
+          <option value="badformat">中途格式不符：收到部分包后回 422（两段流式说明）</option>
           <option value="bodyonly">旧源站：只等正文，从不回 100</option>
         </select>
       </fieldset>
@@ -116,6 +117,14 @@
         <button id="abortBtn" class="btn btn-danger" disabled>中止</button>
         <button id="resetBtn" class="btn btn-ghost">清空记录</button>
       </div>
+
+      <button id="sampleBadBtn" class="btn btn-sample" type="button">
+        🧪 一键样例：构建包传到一半，源站回 422（错误说明分两段流式返回）
+      </button>
+      <div class="hint sample-hint">
+        自动配置：等待 100 客户端 · 源站 <code>badformat</code>（收到 64 KiB 部分包即判格式不符）·
+        1 MiB 包 · 代理→源站 128 KiB/s 慢链路 · 两段说明间隔 350 ms。
+      </div>
     </section>
 
     <!-- 右：实时观测与结果 -->
@@ -162,6 +171,15 @@
         <div id="resultSummary" class="result-empty">尚未试传。选择参数后点击“开始试传”。</div>
         <pre id="resultJson" class="json hidden"></pre>
         <div id="integrity" class="integrity hidden"></div>
+        <div id="badFormatPanel" class="bad-panel hidden">
+          <h3>🧪 中途格式拒收 · 源站 422 完整错误说明（两段流式）</h3>
+          <div class="bad-bytes">
+            <span class="bad-byte">源站实收正文 <b id="badOriginBytes">—</b></span>
+            <span class="bad-byte">代理已提交源站 <b id="badProxyBytes">—</b></span>
+            <span class="bad-byte">客户端已发 <b id="badClientBytes">—</b></span>
+          </div>
+          <pre id="errorExplain" class="error-explain"></pre>
+        </div>
       </section>
 
       <section class="card">
@@ -174,7 +192,8 @@
   <footer class="footer">
     <div>
       <b>门控规则</b>：代理向源站发头时强制 <code>Expect: 100-continue</code>；自请求头发出起，收到源站 100 或等待超时才放行正文；
-      放行前收到拒收则原样转回状态码且源站正文为 0；超时放行后迟到的 100 只记录、不重复放行。
+      放行前收到拒收则原样转回状态码且源站正文为 0；<b>放行转发途中收到最终拒收（如 422）则立即切断余下正文上送，错误说明流式回传，客户端无需传完整个包</b>；
+      超时放行后迟到的 100 只记录、不重复放行；复用客户端连接时先排空本次剩余正文，需要关连接时等响应发完再关。
     </div>
     <div class="footer-links">
       <a href="/api/health" target="_blank">web /api/health</a>

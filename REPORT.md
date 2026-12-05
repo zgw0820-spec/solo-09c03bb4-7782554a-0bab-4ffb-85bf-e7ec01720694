@@ -114,3 +114,164 @@ bash scripts/run-local.sh
 node scripts/trial-client.mjs --mode expect --origin reject --name existing-pkg.bin
 # 浏览器打开 http://127.0.0.1:18088
 ```
+
+---
+
+# 第二轮交付：中途 422 拒收转发修复（2026-12-05）
+
+## 五、需求与问题复现
+
+新增需求场景：**构建包传到一半，源站发现格式不符并回 422，错误说明分两段流式发出；
+代理却一边转发错误说明、一边继续把整包往慢链路上送。** 要求：
+
+1. 代理收到最终拒收后**立即停送余下正文**（已交给传输层的字节允许到达）；
+2. 客户端**无需传完整个包**即可收到源站状态码与**完整响应体**，错误说明同样**流式回传**；
+3. 复用客户端连接时**先排空本次剩余正文**；需要关连接时**等响应发完再关**；
+4. 正常定长上传与 `100 Continue` 协商照旧；
+5. Compose 起栈，试传页加一个一键样例，页面显示**源站实收字节数**与**完整说明**。
+
+旧代码只覆盖“门控放行前拒收”（`handleEarlyRejection`，源站正文 0）。放行后正文由
+唯一一条 `pipeline(req, Meter, upReq)` 传输，而 `upReq` 的 `response` 事件在
+`released=true` 时无条件走 `relayUpstreamResponse`——于是 422 响应虽然被转回客户端，
+正文管线仍在把后续字节写向源站，正是题目描述的缺陷。
+
+## 六、修复内容
+
+### 1. `proxy/src/server.js`（核心修复）
+
+- **Meter 增加拒收丢弃开关**：`stopUpstream()` 置 `st.upstreamStopped`、清掉限速
+  待发定时器并释放当前 `_transform` 回调；此后每个客户端块在计数
+  `clientBytesRead` 后直接 `callback()` 丢弃，**不再 push 给 `upReq`**。
+  已进入 `upReq` 写缓冲/内核发送缓冲的块属于“已交给传输层”，按需求允许到达。
+- **正文转发改为显式两段 pipe**：`req.pipe(meter); meter.pipe(upReq)`（原先的三合一
+  `pipeline(req, meter, upReq)`）。这是本轮关键改动：中途拒收时执行
+  `meter.stopUpstream()` + `meter.unpipe(upReq)`，**只切断上游腿**；
+  实验确认 `unpipe` 会移除 pipe 的 `end` 转发监听，因此不会再以
+  “`Content-Length`=全包、实写=前缀”的截断请求去 `end()` 上游连接
+  （初版用“标志位丢弃 + 保留 pipeline”方案，自测 T10 复现了该截断 end 导致源站
+  解析失步、连接串流 `HPE_INVALID_METHOD`、keep-alive 复用 `ECONNRESET` 的问题；
+  原型实验 `/tmp/exp-mid/proto4-flagdrop.mjs` 与最终的显式 pipe 方案
+  经 T10/T11 验证后定稿）。
+- **新增 `handleMidUploadRejection(upRes)`**：置 `phase='mid-rejected'`、
+  `rejectPhase='mid-body'`，记录 `midRejectLatencyMs`（发头→422），保留
+  `gateWaitMs` 为门控放行耗时（不再被拒收时延覆盖）；切断上游腿后用独立
+  `pipeline(upRes, res)` 流式回传 422；在 `upRes` 的 `end/error` 后才
+  `upReq.destroy()` 清理 proxy→origin 套接字——不触碰客户端响应腿，也不级联
+  销毁客户端请求流（因此客户端 keep-alive 连接在剩余正文被丢弃式排空后可复用）。
+- **响应分支三分类**：`!released` → 放行前拒收；`released && !bodyPipelineDone`
+  → 中途拒收；正文腿已完成 → 普通响应。`upReq` error 处理器对 `mid-body`
+  收尾错误直接返回，绝不在响应已发出后 `res.destroy()`；各错误写 502 处加
+  destroyed/try 防护。
+- **可观测标记/快照**：响应头新增 `X-Proxy-Reject-Phase: mid-body|early`、
+  `X-Proxy-Stop-At-Upstream-Bytes`；`/__proxy/stats` 快照新增 `rejectPhase`、
+  `stoppedAtUpstreamBytes`、`midRejectLatencyMs`、`clientBodyDrained`。
+- 顺带修复一个**既有崩溃**：`proxyBodyless` 以 `st=null` 调用
+  `relayUpstreamResponse`，其 pipeline 回调无条件 `st.t...`，任何经代理转发的
+  无正文请求响应结束都会抛 `TypeError` 并杀掉代理进程（本轮冒烟时被
+  `GET /__origin/health` 经代理触发；原 54 项自测未覆盖该路径）。已加空值保护。
+
+### 2. `origin/src/server.js`（新样例模式 `badformat`）
+
+- 新增第四种模式 `mode=badformat&badAt=<字节>&errDelay=<ms>&agreeDelay=<ms>`：
+  注册 `checkContinue` 后先按 `agreeDelay` 回 `100`（与正常门控协商一致），
+  流式读正文并计数/哈希；累计达到 `badAt`（默认 32KiB，页面样例传 64KiB）时
+  判定缺少 `GSB-PKG-FORMAT=v2` 格式标记，回 **422 `bad_format`**。
+- 错误说明为**两段中文纯文本**：`res.writeHead(422, {'content-type':'text/plain'})`
+  且**不设 Content-Length**，第一段立即 `write`，`errDelay`（默认 350ms）后
+  写第二段并 `end()`——Node 以 chunked 逐段 flush，代理逐段透传，可观测到
+  两段到达间隔≈配置值。响应带 `X-Origin-Gate: mid-body-reject`、
+  `X-Origin-Bytes-Read`、`X-Origin-Reject-At-Bytes`、`X-Origin-Segments: 2`。
+- 会话快照新增 `errorCode/rejectAtBytes/segmentsSent/badAtBytes`；
+  `clientError` 处理器用 `WeakSet respondedSockets` 区分“已发出响应的连接”，
+  对中途断连导致的 `HPE_INVALID_EOF_STATE` 等只 `socket.destroy()`，不再把
+  `HTTP/1.1 400` 原始字节写进已完成的 422 响应流。
+
+### 3. 试传页与共享客户端 / API / CLI / 自测
+
+- `lib/trial-client.js`：`buildUploadPath` 支持 `badformat` 的 `badAt/errDelay`
+  （badformat 也带 `agreeDelay`）。
+- `web/src/server.js`：`validateConfig` 白名单加入 `badformat`，新增
+  `badAtBytes`（默认 64KiB，钳 1KiB–16MiB）与 `errSegmentDelayMs`（默认 350，
+  钳 0–10000）并透传构造路径。
+- `web/public/index.html`：源站模式下拉新增“中途格式不符…422（两段流式说明）”；
+  操作区新增 **`🧪 一键样例：构建包传到一半，源站回 422`** 按钮（自动填
+  expect + badformat + 200ms 同意 + 1500ms 时限 + 1MiB + 128KiB/s +
+  包名 `gsb-bad-format-build.tar.gz`）；结果卡新增 `#badFormatPanel`
+  （源站实收 / 代理已提交 / 客户端已发三个字节数 + `#errorExplain` 完整说明）；
+  页脚门控规则补中途拒收/排空/关连接语义。
+- `web/public/app.js`：样例预设与一键启动；轮询缓存最近三方统计；
+  `renderPhase/renderTimeline/renderFinal` 识别 `rejectPhase==='mid-body'`
+  与 422 纯文本说明，渲染红色中途拒收徽标、时间线里程碑、专用字节面板与完整
+  两段说明，JSON 视图加入 `rejectPhase/stopAt/originStats/errorExplanation`；
+  新元素 id 全部在 HTML 中存在（41 个 `$()` 引用交叉核对无缺失）。
+- `web/public/styles.css`：新增 `.btn-sample`（琥珀色样例按钮）、
+  `.bad-panel/.bad-bytes/.error-explain` 样式。
+- `scripts/trial-client.mjs`：新增 `--bad-at/--err-delay` 与 badformat 示例；
+  **修复 `parseSize` 不识别速率后缀 `/s` 的既有问题**（`--rate 128KiB/s`
+  以前静默解析为 0 不限速，现正确得 131072 B/s）；结果输出含
+  `rejectPhase/stopAtUpstreamBytes/errorExplanation`。
+- `test/selftest.mjs`：`runTrialCase` 透传新参数；新增三个场景共 **21 项断言**：
+  - **T9**（runTrial，expect + badformat，512KiB @128KiB/s，badAt=64KiB，
+    errDelay=250）10 项：422、两段标记与错误码、门控仍 `continue` 且客户端收 100、
+    响应头/统计双标 `mid-body`、上游写入为 `(0,size)` 前缀、停止点一致、
+    源站部分实收且阶段正确、两段已发、`X-Origin-Bytes-Read` 透传；
+  - **T10**（裸 keep-alive Agent + 8KiB/30ms 慢客户端）7 项：422、两段完整、
+    两段到达间隔 ≥180ms（实测 299–300ms）、响应结束时客户端仅发 139264/524288、
+    **排空后同一连接 `GET /__proxy/health → 200`**、代理/源站统计为部分前缀；
+  - **T11**（`Connection: close` 裸客户端）4 项：422、两段完整、响应带
+    `connection: close`、**套接字关闭时刻不早于响应体读完**（实测同为 ~204ms）。
+  - T1 的门控标记断言加强为“正常响应不得带 `x-proxy-reject-phase`”，锁定分类。
+- `README.md`：同步四种源站模式、中途拒收时序与标记头、样例按钮、CLI 示例、
+  自测场景与断言数、目录/行为说明。`docker-compose.yml` 与三个 Dockerfile
+  **无需改动**（新代码均在被 COPY 的 `proxy/src、origin/src、web/src、web/public、lib` 内）。
+
+## 七、第二轮实测结果（Node v22.23.4，宿主直接运行同一份容器代码）
+
+| 验证 | 命令/方式 | 结果 |
+|---|---|---|
+| 最终全量自测（自拉起 origin/proxy/web，proxy 带 `--expose-gc`） | `node test/selftest.mjs`，日志 `/tmp/selftest-final.log` | **75 通过 / 0 失败，退出码 0**（T1–T8 原场景 + T9/T10/T11 新 21 项 + 3 个服务健康检查；T1=9、T2=6、T3=7、T3b=4、T4=6、T5=7、T6=3、T7=3、T8=6、T9=10、T10=7、T11=4、健康 3） |
+| 修复过程回归 | 第一轮“标志丢弃+三合一 pipeline”版扩展自测对活栈 | T9/T11 全过，T10 6 项失败（502 ECONNRESET + 连接串流）；据此定位截断 end/复用问题并改为显式 pipe |
+| 显式 pipe 定稿后对活栈扩展自测 | `node test/selftest.mjs`（自动探测外部栈），`/tmp/selftest-t10fix.log` | **72/72 通过**（外部模式无 3 个 spawn 健康检查） |
+| 原 54 项套件对新代码回归 | 先于本轮改动的基线 `/tmp/selftest-baseline.log` 54/54；新代码外部回归 `/tmp/selftest-regress.log` | 基线 54/54；新代码外部模式 **51/51**（T1–T8 无回归） |
+| 页面样例全链路契约 | `/tmp/exp-mid/web-sample-check.mjs` 经 `run-local.sh` 栈 POST `/api/trials`（与按钮同一配置） | **WEB SAMPLE CONTRACT: PASS**：trial `82fe621f-…` state=done；`422 / gate=continue / waitMs=213 / rejectPhase=mid-body / stopAt=98304`；说明 706 字符、两段标记齐全；源站 `bytesRead=98304、rejectAt=98304、segments=2`；代理终态 `clientBytesRead=1048576、upstreamBytesWritten=98304、clientBodyDrained=true、midRejectLatency=967`；`/`、`/app.js`、`/styles.css` 均含新样例控件/逻辑/样式 |
+| CLI 正常上传（收尾“正常上传”试跑） | `node scripts/trial-client.mjs --mode expect --origin agree --agree-delay 200 --size 256KiB` | **HTTP 200**，`gate=continue wait=202ms clientContinue=1`；客户端/代理读/代理写/源站均 262144；客户端与源站 SHA-256 均 `bf6b10281ab7f11c…`；`rejectPhase=null` |
+| CLI 中途拒收（真限速） | `… --origin badformat --bad-at 64KiB --err-delay 350 --size 1MiB --rate 128KiB/s --agree-delay 200` | **HTTP 422**，`gate=continue wait=201ms`（100 协商照旧），`rejectPhase=mid-body`，上游写入冻结 `98304/1048576`，两段说明齐全（689 字符）；`--rate 128KiB/s` 后缀解析修复生效 |
+| T10 关键时序 | 裸慢客户端（8KiB/30ms） | 两段说明到达 t=212ms 与 t=512ms（**间隔 300ms**）；响应结束时客户端仅发 **139264/524288 B**；同连接复用 GET `/__proxy/health` **200**；代理上游写入=源站实收=**65536 B** |
+| T11 关连接时序 | `Connection: close` 裸客户端 | 422 两段完整；响应头 `connection: close`；响应体读完 t=204ms、套接字关闭 t=204ms（关闭不早于响应发完） |
+| 32MiB 流式内存（T7，最终自拉起） | proxy `--expose-gc` + `?gc=1` | 上传成功、字节/哈希一致；GC 后 **heap 7.1→7.1 MiB（Δ+0.1）**，RSS 60.3→81.1 MiB（Δ+20.8，常驻缓冲），无整包囤积 |
+| 静态/语法核对 | `node --check` 全部 JS、`bash -n scripts/run-local.sh`、DOM id 交叉核对 | 全部通过；app.js 41 个 `$()` 引用对应 HTML 43 个 id，无缺失 |
+| 日志扫描 | 三轮运行的 proxy/origin/web 日志 | 无 `TypeError/ReferenceError/SyntaxError/uncaught`；最终轮 origin 仅 3 条 `client_error HPE_INVALID_EOF_STATE`，分别对应 T9/T10/T11 中途拒收后代理在收齐 422 后销毁前缀未发完的上游套接字——属预期收尾，已被 `respondedSockets` 守卫安全处理（不写 400、不污染响应），三个客户端均收到完整两段说明 |
+
+关键数字解读（样例预设）：1 MiB 包、代理→源站 128 KiB/s 慢链路、源站 64 KiB 探针；
+实际拒收点因 32KiB 分块边界落在 96/128 KiB（“已交给传输层”的在途块允许到达），
+而代理在收到 422 后上游计数器立即冻结、客户端侧 1 MiB 剩余正文被排空丢弃
+（`clientBodyDrained=true`）——慢链路上没有再送余下约 0.9 MiB，页面四条字节条
+会直观呈现“客户端/代理读 100%、代理发源站/源站读停在 ~96–128 KiB”的对比。
+
+## 八、本轮未完成项 / 已知限制（如实说明）
+
+1. **Docker Compose 仍未在本沙箱实际执行**：环境无 `docker`/`docker-compose`/
+   `podman` 等 CLI、无 `/var/run/docker.sock`，也无 PyYAML（无法用 Python 校验
+   YAML）。`docker-compose.yml` 与三个 Dockerfile 本轮**未修改**，其 COPY 的
+   `proxy/src、origin/src、web/src、web/public、lib` 均已用宿主 Node v22.23.4
+   以同一份源码完整跑通 75 项自测与实栈冒烟（镜像基础 `node:20-alpine`，所用
+   API 兼容 Node ≥18.17）。**建议在有 Docker 的环境执行
+   `docker compose up --build` 后打开 http://localhost:18088，点击“🧪 一键样例”
+   做最终容器级与浏览器验收。**
+2. **未做真实浏览器人工点击**：沙箱无 Chromium。前端已通过 `node --check`、
+   DOM id 交叉核对，并按页面真实调用的同一套 HTTP 契约验证了
+   `POST /api/trials` + 轮询 + 两个跨端口统计端点 + 静态资源；DOM 交互/视觉
+   未在图形浏览器实测。
+3. **上游收尾日志噪声**：中途拒收后代理在收齐 422 响应即销毁“请求体未发完”的
+   上游套接字，源站可能记录一条 `HPE_INVALID_EOF_STATE` 的 `client_error`
+   （最终轮 3 条，每场景 1 条）。功能与响应完整性不受影响，已在源站
+   `clientError` 中按“该连接已发过响应”改为直接销毁；若后续希望日志完全干净，
+   可在源站 badformat 拒收后主动 `req.resume()` 排空或在代理侧发 TCP RST 前
+   半关闭，属于增强项。
+4. 沿用第一轮的演示边界：源站登记册为进程内存、代理单实例、无鉴权/TLS/重试/
+   指标；代理仅支持定长 `Content-Length` 上传（chunked 回 501）；页面“客户端”
+   由 web 服务端原始 HTTP 客户端扮演（浏览器标准 API 不能设 `Expect`/裸 TCP）。
+5. 本轮未创建 git commit（用户未要求）；工作树保持在 `main` 分支的未提交修改
+   状态（仓库初始提交以“平台归档”形式记录，索引中旧文件为删除态、工作树为
+   新文件，与会话开始时的 git 状态一致）。
+
